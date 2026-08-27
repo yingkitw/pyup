@@ -1,0 +1,14 @@
+[package]
+name = "pyup"
+version = "0.1.0"
+edition = "2021"
+description = "Update all outdated Python packages in one call"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+
+[profile.release]
+lto = true
+strip = true

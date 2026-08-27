@@ -2,7 +2,13 @@
 name = "pyup"
 version = "0.1.0"
 edition = "2021"
-description = "Update all outdated Python packages in one call"
+description = "Fast Rust CLI to check and upgrade all outdated Python packages with a single pip install call. Supports uv, pyproject.toml config, dependency constraints, and parallel PyPI checks."
+authors = ["Ying Kit WONG"]
+repository = "https://github.com/yingkitw/pyup"
+homepage = "https://github.com/yingkitw/pyup"
+license = "Apache-2.0"
+keywords = ["python", "pip", "upgrade", "uv", "outdated"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

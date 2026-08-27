@@ -11,7 +11,7 @@ fn main() {
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(30))
         .build();
     for p in &pkgs {
         match pyup::latest(&agent, p, pre) {

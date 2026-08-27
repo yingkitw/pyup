@@ -9,9 +9,6 @@
 *.dylib
 *.dll
 
-# Cargo
-Cargo.lock
-
 # Editor / IDE
 .vscode/
 .idea/

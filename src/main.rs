@@ -1,5 +1,5 @@
 use clap::{ArgAction, Command as ClapCommand, ValueEnum};
-use pyup::{bump_level, cmp_version, glob_match, latest, parse_constraints, parse_pip_list, parse_pyproject_config, violates_constraint, Bump, PyupConfig};
+use pyup::{bump_level, cmp_version, glob_match, latest, parse_constraints, parse_pip_list, parse_pyproject_config, parse_snapshot, serialize_snapshot, update_requirements_pins, violates_constraint, Bump, PyupConfig};
 use std::cmp::Ordering;
 use std::io::{BufRead, IsTerminal, Write};
 use std::process::Command;
@@ -69,6 +69,9 @@ fn build_command() -> ClapCommand {
         .arg(clap::Arg::new("upgrade-strategy").long("upgrade-strategy").value_name("STRATEGY").help("Dependency upgrade strategy: only-if-needed (default) or eager"))
         .arg(clap::Arg::new("target").long("target").value_parser(clap::value_parser!(Target)).help("Maximum upgrade level to apply [possible values: patch, minor, major]"))
         .arg(clap::Arg::new("jobs").short('j').long("jobs").default_value("32").help("Parallel PyPI requests"))
+        .arg(clap::Arg::new("save").long("save").value_name("FILE").help("Update == pins in this requirements file after upgrade (e.g. requirements.txt)"))
+        .arg(clap::Arg::new("rollback").long("rollback").action(ArgAction::SetTrue).help("Restore packages to pre-upgrade versions from the last snapshot"))
+        .arg(clap::Arg::new("no-check").long("no-check").action(ArgAction::SetTrue).help("Skip post-upgrade 'pip check' consistency verification"))
 }
 
 /// Merged CLI args + config defaults. CLI flags take priority over config.
@@ -87,6 +90,9 @@ struct Args {
     upgrade_strategy: Option<String>,
     target: Option<Target>,
     jobs: usize,
+    save: Option<String>,
+    rollback: bool,
+    no_check: bool,
 }
 
 fn main() {
@@ -168,10 +174,18 @@ fn merge_args(m: &clap::ArgMatches, cfg: &PyupConfig) -> Args {
         upgrade_strategy,
         target,
         jobs,
+        save: m.get_one::<String>("save").cloned(),
+        rollback: m.get_flag("rollback"),
+        no_check: m.get_flag("no-check"),
     }
 }
 
 fn run(args: &Args) -> Result<(), String> {
+    // --rollback: restore packages to pre-upgrade versions from the last snapshot.
+    if args.rollback {
+        return run_rollback(args);
+    }
+
     let installed = installed(&args.python, args.uv)?;
     if installed.is_empty() {
         println!("No packages installed.");
@@ -357,9 +371,31 @@ fn run(args: &Args) -> Result<(), String> {
         None => vec![],
     };
 
+    // Save a snapshot of pre-upgrade versions for --rollback.
+    let snapshot: Vec<(String, String)> = selected
+        .iter()
+        .map(|(name, current, _)| (name.clone(), current.clone()))
+        .collect();
+    let _ = save_snapshot(&snapshot); // non-fatal if snapshot can't be saved
+
     // Try installing all packages in one call (pyup's core promise).
     let upgraded = run_pip_install(&args.python, args.uv, &strategy_args, &specs)?;
     println!("Done. Upgraded {} package(s).", upgraded);
+
+    // Update requirements file if --save was specified.
+    if let Some(path) = &args.save {
+        let upgrades: Vec<(String, String, String)> = selected
+            .iter()
+            .map(|(name, current, latest_v)| (name.clone(), current.clone(), latest_v.clone()))
+            .collect();
+        save_requirements(path, &upgrades)?;
+    }
+
+    // Post-upgrade consistency check (pip check / uv pip check).
+    if !args.no_check {
+        run_post_upgrade_check(&args.python, args.uv);
+    }
+
     Ok(())
 }
 
@@ -500,23 +536,26 @@ fn installed(python: &str, use_uv: bool) -> Result<Vec<(String, String)>, String
     parse_pip_list(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Fetch exact-pin constraints from the local Python environment.
-/// Uses `importlib.metadata` to scan all installed packages for `==X.Y.Z` requirements.
+/// Fetch dependency constraints from the local Python environment.
+/// Uses `importlib.metadata` to scan all installed packages for version specifiers
+/// (`==`, `!=`, `>=`, `<=`, `>`, `<`, `~=`) in their requirements.
 /// Returns a list of constraints; failures are non-fatal (returns empty vec).
-fn fetch_constraints(python: &str) -> Result<Vec<pyup::Constraint>, String> {
+fn fetch_constraints(python: &str) -> Result<Vec<pyup::SpecConstraint>, String> {
     let script = r#"
 import importlib.metadata, json, re
 norm = lambda s: s.lower().replace('_', '-')
 constraints = []
+# Match: package_name OP version  (OP is one of ==, !=, >=, <=, >, <, ~=)
+spec_re = re.compile(r'^([A-Za-z0-9_.-]+)\s*(==|!=|>=|<=|~=|>|<)\s*([A-Za-z0-9_.!+*-]+)$')
 for dist in importlib.metadata.distributions():
     name = dist.metadata['Name']
     if not name:
         continue
     for r in (dist.requires or []):
         r = r.split(';')[0].strip()
-        m = re.match(r'^([A-Za-z0-9_.-]+)\s*==\s*([A-Za-z0-9_.-]+)$', r)
+        m = spec_re.match(r)
         if m:
-            constraints.append({'dep': norm(m.group(1)), 'version': m.group(2), 'by': name})
+            constraints.append({'dep': norm(m.group(1)), 'op': m.group(2), 'version': m.group(3), 'by': name})
 print(json.dumps(constraints))
 "#;
     let out = Command::new(python)
@@ -528,4 +567,110 @@ print(json.dumps(constraints))
         return Ok(Vec::new()); // non-fatal
     }
     parse_constraints(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Run `pip check` (or `uv pip check`) after upgrade to verify environment consistency.
+/// If issues are found, prints them and suggests `--rollback`.
+/// Non-fatal: only informs, never changes the exit code.
+fn run_post_upgrade_check(python: &str, uv: bool) {
+    let mut cmd = if uv {
+        let mut c = Command::new("uv");
+        c.arg("pip").arg("check");
+        c
+    } else {
+        let mut c = Command::new(python);
+        c.arg("-m").arg("pip").arg("check");
+        c
+    };
+    let out = cmd.output();
+    let out = match out {
+        Ok(o) => o,
+        Err(_) => return, // non-fatal
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        if !stdout.trim().is_empty() {
+            eprintln!("{stdout}");
+        }
+    } else {
+        eprintln!("Warning: environment consistency issues detected:");
+        if !stdout.trim().is_empty() {
+            eprintln!("{stdout}");
+        }
+        if !stderr.trim().is_empty() {
+            eprintln!("{stderr}");
+        }
+        eprintln!("Run `pyup --rollback` to restore pre-upgrade versions if needed.");
+    }
+}
+
+/// Read a requirements file, update `==` pins for upgraded packages, write it back.
+/// Preserves comments, blank lines, option lines (`-r`, `-e`, `--index-url`, etc.),
+/// and non-`==` specifiers. Only `name==old_version` lines for upgraded packages change.
+fn save_requirements(path: &str, upgrades: &[(String, String, String)]) -> Result<(), String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {path}: {e}"))?;
+    let (new_content, changed) = update_requirements_pins(&content, upgrades);
+    if changed == 0 {
+        eprintln!("--save: no pins to update in {path}");
+        return Ok(());
+    }
+    std::fs::write(path, &new_content)
+        .map_err(|e| format!("failed to write {path}: {e}"))?;
+    println!("Updated {changed} pin(s) in {path}.");
+    Ok(())
+}
+
+/// Path to the snapshot file (`.pyup-snapshot.json` in CWD).
+fn snapshot_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(".pyup-snapshot.json")
+}
+
+/// Save a pre-upgrade snapshot to `.pyup-snapshot.json` in CWD.
+/// Non-fatal: if the file can't be written, the upgrade still proceeds.
+fn save_snapshot(upgrades: &[(String, String)]) -> Result<(), String> {
+    if upgrades.is_empty() {
+        return Ok(());
+    }
+    let json = serialize_snapshot(upgrades);
+    std::fs::write(snapshot_path(), &json)
+        .map_err(|e| format!("failed to write snapshot: {e}"))?;
+    eprintln!("Snapshot saved ({} package(s) — use --rollback to restore).", upgrades.len());
+    Ok(())
+}
+
+/// Load a snapshot from `.pyup-snapshot.json` in CWD.
+fn load_snapshot() -> Result<Vec<(String, String)>, String> {
+    let path = snapshot_path();
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("no snapshot found ({}): {e}", path.display()))?;
+    parse_snapshot(&content)
+}
+
+/// Restore packages to pre-upgrade versions from the snapshot, then delete it.
+fn run_rollback(args: &Args) -> Result<(), String> {
+    let snapshot = load_snapshot()?;
+    if snapshot.is_empty() {
+        println!("Snapshot is empty — nothing to roll back.");
+        return Ok(());
+    }
+
+    let specs: Vec<String> = snapshot
+        .iter()
+        .map(|(name, version)| format!("{name}=={version}"))
+        .collect();
+    let strategy_args: Vec<String> = match &args.upgrade_strategy {
+        Some(s) => vec!["--upgrade-strategy".to_string(), s.clone()],
+        None => vec![],
+    };
+
+    println!("Rolling back {} package(s) to pre-upgrade versions...", snapshot.len());
+    let upgraded = run_pip_install(&args.python, args.uv, &strategy_args, &specs)?;
+    println!("Done. Rolled back {} package(s).", upgraded);
+
+    // Delete the snapshot after successful rollback.
+    let _ = std::fs::remove_file(snapshot_path());
+    eprintln!("Snapshot deleted.");
+    Ok(())
 }

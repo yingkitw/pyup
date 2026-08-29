@@ -13,8 +13,12 @@ pyup is a two-file Rust binary: a library crate (`src/lib.rs`) holding all testa
 ```
 src/lib.rs   ── pure logic ──────────────────────────────────────
   parse_pip_list(json) -> Vec<(name, version)>
-  parse_constraints(json) -> Vec<Constraint>
+  parse_constraints(json) -> Vec<SpecConstraint>
+  satisfies_specifier(version, op, bound) -> bool
   violates_constraint(name, latest, constraints) -> Option<by>
+  update_requirements_pins(content, upgrades) -> (String, count)
+  serialize_snapshot(upgrades) -> JSON string
+  parse_snapshot(json) -> Vec<(name, version)>
   parse_pyproject_config(toml) -> PyupConfig
   latest(agent, name, pre) -> latest version string (network)
   latest_fast_path(resp, pre) -> version (streaming, up to 128KB)
@@ -26,14 +30,19 @@ src/lib.rs   ── pure logic ────────────────�
   cmp_version(a, b) -> Ordering
   bump_level(current, latest) -> Option<Bump>
   Bump enum: Patch < Minor < Major
-  Constraint struct: dep, version, by
+  SpecConstraint struct: dep, operator, version, by
   PyupConfig struct: python, skip, pre, target, jobs, upgrade_strategy, filter
 src/main.rs  ── I/O + orchestration ────────────────────────────
   build_command(): clap Command builder (14 flags)
   merge_args(matches, cfg): CLI + config merge (CLI wins)
   run(args): installed → constraints → filter → parallel fetch → diff → output → confirm → pip/uv call
   installed(python, use_uv): shells out to pip/uv list --format=json
-  fetch_constraints(python): runs importlib.metadata script for exact pins
+  fetch_constraints(python): runs importlib.metadata script for all PEP 440 specifiers
+  save_requirements(path, upgrades): updates == pins in requirements file
+  save_snapshot(upgrades): writes .pyup-snapshot.json before upgrade
+  load_snapshot(): reads .pyup-snapshot.json for --rollback
+  run_rollback(args): restores pre-upgrade versions from snapshot
+  run_post_upgrade_check(python, uv): runs pip check after upgrade
   run_pip_install(python, uv, strategy, specs): single call + conflict retry
   pip_install(python, uv, strategy, specs): one pip/uv install call
   interactive_select(outdated, w): per-package [y/n/a/q] prompt
@@ -57,7 +66,7 @@ src/main.rs  ── I/O + orchestration ─────────────�
                 └──────────────────────────┘       → fast path: read 8KB chunks until info.version
                         │                           (up to 128KB; ~7KB six, ~28KB ruff, ~82KB matplotlib)
                         │                           → fallback: full parse releases (pre-release filter)
-                        │                           → constraint check: skip if pinned by another pkg
+                        │                           → constraint check: skip if specifier violated by another pkg
                         │                           (skip pre unless --pre, skip yanked/empty)
                         ▼  cmp_version(latest, current) == Greater  →  outdated
                         │  bump_level(current, latest) <= --target threshold (if set)
@@ -84,6 +93,28 @@ src/main.rs  ── I/O + orchestration ─────────────�
                 │ retry individually       │
                 │ skip conflicting pkgs    │
                 └──────────────────────────┘
+                        │
+                        ▼  if --save <FILE>:
+                ┌──────────────────────────┐
+                │ save_requirements()      │
+                │ update == pins in file   │
+                │ preserve comments/opts   │
+                └──────────────────────────┘
+                        │
+                        ▼  snapshot saved before upgrade:
+                ┌──────────────────────────┐
+                │ .pyup-snapshot.json      │
+                │ {name: old_version}      │
+                └──────────────────────────┘
+                        │
+                        ▼  pyup --rollback:
+                ┌──────────────────────────┐
+                │ run_rollback()           │
+                │ load snapshot             │
+                │ single pip install        │
+                │ name==old_version ...    │
+                │ delete snapshot           │
+                └──────────────────────────┘
 ```
 
 ## Key design decisions
@@ -97,8 +128,8 @@ pyup reads `[tool.pyup]` from `pyproject.toml` in the CWD for default flag value
 ### One pip call (with conflict retry)
 The single `pip install --upgrade` with all specs concatenated is pyup's defining feature. It is faster than per-package installs and matches the "update everything in one call" promise. Every new feature must preserve this — interactive selection (`--interactive`) collects choices first, then issues one call. If the single call fails (dependency conflict), `run_pip_install()` automatically retries packages individually via `pip_install()`, skipping the ones that conflict. This handles cases like `ibm-cos-sdk` requiring `jmespath<=1.0.1` while pyup also tries to upgrade `jmespath`.
 
-### Exact-pin constraints
-Before checking PyPI, `fetch_constraints()` runs a Python script using `importlib.metadata` to scan all installed packages for `==X.Y.Z` requirements. `violates_constraint()` checks each package against these pins — if a package is pinned to a specific version by another installed package, pyup skips the upgrade. This prevents breaking dependent packages (e.g. `pydantic 2.13.4` pins `pydantic-core==2.46.4`). Name normalization follows PEP 503 (lowercase + `_` → `-`). Constraint fetching is non-fatal.
+### Dependency specifier constraints
+Before checking PyPI, `fetch_constraints()` runs a Python script using `importlib.metadata` to scan all installed packages for PEP 440 version specifiers (`==`, `!=`, `>=`, `<=`, `>`, `<`, `~=`). `satisfies_specifier()` checks if a candidate version meets a single specifier. `violates_constraint()` checks each package against all constraints — if upgrading would violate any specifier imposed by another installed package, pyup skips it. This prevents breaking dependent packages (e.g. `pydantic 2.13.4` pins `pydantic-core==2.46.4`; `ibm-cos-sdk` requires `jmespath>=0.10.0,<=1.0.1`). The `~=` compatible-release operator computes the upper bound by incrementing the second-to-last numeric component. Name normalization follows PEP 503 (lowercase + `_` → `-`). Constraint fetching is non-fatal.
 
 ### PEP 440-ish comparator
 A full PEP 440 parser was rejected as disproportionate for comparing concrete version strings from `pip list` and PyPI. The tokenizer + `word_rank` + `tail_order` approach handles the vast majority of real-world versions correctly (see `MEMORY.md` §1 for known gaps). The comparator is symmetric-by-construction and tested in both directions.
@@ -113,7 +144,7 @@ No `thiserror` / `anyhow`. Errors are user-facing messages; the crate stays depe
 `pip` is always lowercased and added to the skip list to prevent self-upgrade foot-guns. User `--skip` entries merge with this default.
 
 ### Testing strategy
-- **Hermetic unit tests** (`lib.rs` `mod tests`): pure functions, no network. `check(a, b, expect)` asserts both directions. Covers `cmp_version`, `tokens`, `is_pre`, `parse_pip_list`, `glob_match`, `bump_level`, `latest_from_json` (yanked/empty filtering), `constraint_violation_detected`, `fast_path_extracts_version_from_prefix`, `fast_path_ignores_version_outside_info`, `fast_path_returns_none_for_prerelease_without_pre_flag`, config parsing. 19 unit tests (1 ignored — network).
+- **Hermetic unit tests** (`lib.rs` `mod tests`): pure functions, no network. `check(a, b, expect)` asserts both directions. Covers `cmp_version`, `tokens`, `is_pre`, `parse_pip_list`, `glob_match`, `bump_level`, `latest_from_json` (yanked/empty filtering), `constraint_violation_detected`, `satisfies_specifier` (exact, comparison, compatible-release), `constraint_violation_range_specifiers`, `fast_path_extracts_version_from_prefix`, `fast_path_ignores_version_outside_info`, `fast_path_returns_none_for_prerelease_without_pre_flag`, `update_requirements_pins` (basic, comments/options, name normalization, no-match, already-up-to-date), `serialize_snapshot`/`parse_snapshot` (roundtrip, empty, bad JSON), config parsing. 31 unit tests (1 ignored — network). 16 CLI tests (each uses an isolated venv to avoid parallel mutation conflicts).
 - **Network tests**: marked `#[ignore = "requires network"]` so `cargo test` is hermetic.
 - **CLI tests** (`tests/cli.rs`): real throwaway venvs with `six==1.16.0` as the canonical outdated fixture. Four isolated venvs avoid test-ordering races:
   - `venv_python()` — shared, mutated by `end_to_end_upgrade_in_one_call`

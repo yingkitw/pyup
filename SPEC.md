@@ -55,6 +55,9 @@ If `pyproject.toml` is missing or has no `[tool.pyup]` section, all config value
 | `--pre` | flag | off | Consider pre-releases (dev/a/b/c/rc) as candidates for "latest". |
 | `--target` | enum | all | Maximum upgrade level to apply: `patch`, `minor`, or `major`. `patch` allows only patch (or finer) bumps; `minor` allows minor + patch; `major` allows everything. Omit to allow all upgrades. |
 | `-j, --jobs` | usize | 32 | Parallel PyPI requests. Clamped to `[1, selected.len()]`. |
+| `--save` | path | — | After a successful upgrade, update `==` pins in this file to match the upgraded versions. Preserves comments, blank lines, `-r`/`-e`/`--index-url` lines, and non-`==` specifiers. Only `name==old_version` lines for upgraded packages are changed. |
+| `--rollback` | flag | off | Restore packages to pre-upgrade versions from `.pyup-snapshot.json` in CWD. Reads the snapshot, reinstalls old versions in a single `pip install` call, then deletes the snapshot. Exits before the normal check/upgrade flow. |
+| `--no-check` | flag | off | Skip the post-upgrade `pip check` (or `uv pip check`) consistency verification. By default, pyup runs `pip check` after every upgrade and reports any issues, suggesting `--rollback` if problems are found. |
 | `-h, --help` | | | Print help. |
 | `-V, --version` | | | Print version. |
 
@@ -156,6 +159,44 @@ Given a `current` and `latest` where `latest > current`, the bump is classified 
 - Installed set: `{python} -m pip list --format=json` → JSON array of `{"name","version"}`. With `--uv`: `uv pip list --python {python} --format=json` (same JSON shape).
 - Upgrade: a single `{python} -m pip install --upgrade [--upgrade-strategy S] {name}=={latest} ...` with all outdated specs concatenated. With `--uv`: `uv pip install --python {python} --upgrade [--upgrade-strategy S] {name}=={latest} ...`.
 - **Conflict retry**: if the single pip call fails (dependency conflict), pyup automatically retries packages individually, skipping the ones that conflict. Successfully upgraded packages are counted; conflicting packages are reported as skipped.
-- **Exact-pin constraints**: before checking PyPI, pyup scans the local environment for exact pins (`==X.Y.Z`) in installed package requirements (via `importlib.metadata`). If a package is pinned to a specific version by another installed package, pyup will not upgrade it beyond that pin. Example: `pydantic 2.13.4` requires `pydantic-core==2.46.4`, so pyup skips upgrading `pydantic-core` to `2.48.0`. This prevents breaking dependent packages.
+- **Dependency specifier constraints**: before checking PyPI, pyup scans the local environment for PEP 440 version specifiers (`==`, `!=`, `>=`, `<=`, `>`, `<`, `~=`) in installed package requirements (via `importlib.metadata`). If upgrading a package would violate any specifier imposed by another installed package, pyup skips it. Examples: `pydantic 2.13.4` requires `pydantic-core==2.46.4`, so pyup skips upgrading `pydantic-core` to `2.48.0`. `ibm-cos-sdk` requires `jmespath>=0.10.0,<=1.0.1`, so pyup skips upgrading `jmespath` to `1.1.0`. The `~=` compatible-release operator is fully supported (e.g. `~=1.4.2` means `>=1.4.2, <1.5.0`).
 - `pip` is always in the skip list (lowercased) to avoid self-upgrade foot-guns.
 - Yanked releases: `latest()` skips versions where all files are yanked or the file list is empty, preventing pyup from recommending uninstallable versions.
+
+## Requirements file sync (`--save`)
+
+After a successful upgrade, if `--save <FILE>` is specified, pyup updates `==` pins in the file to match the upgraded versions:
+
+- **Updated**: lines matching `name==old_version` where `name` was upgraded. The version is replaced in-place, preserving leading whitespace and trailing comments.
+- **Preserved unchanged**: comments (`#`), blank lines, option lines (`-r`, `-e`, `--index-url`, `--extra-index-url`), and lines with non-`==` specifiers (`>=`, `<=`, `~=`, `!=`).
+- **Name normalization**: PEP 503 (lowercase + `_` → `-`), so `pydantic_core==2.41.5` matches an upgrade to `pydantic-core`.
+- **No-op**: if no pins match upgraded packages, pyup prints `--save: no pins to update in {file}` and does not write.
+- **Output**: `Updated {n} pin(s) in {file}.` on success.
+- `--save` is ignored in `--dry-run`/`--check`/`--json` mode (those exit before the upgrade step).
+
+## Rollback (`--rollback`)
+
+Before every upgrade (when not `--dry-run`/`--check`/`--json`/`--rollback`), pyup saves a snapshot of the packages being upgraded to `.pyup-snapshot.json` in CWD:
+
+```json
+{
+  "six": "1.16.0",
+  "requests": "2.31.0"
+}
+```
+
+`pyup --rollback` reads the snapshot and reinstalls the old versions in a single `pip install name==old_version ...` call. After a successful rollback, the snapshot file is deleted. If no snapshot exists, pyup prints an error and exits 1.
+
+- The snapshot only records packages that were upgraded — not the entire installed set.
+- The snapshot is overwritten on each upgrade (only the most recent upgrade can be rolled back).
+- `--rollback` bypasses the normal check/upgrade flow entirely (no PyPI fetch, no confirmation prompt).
+- `--rollback` works with `--uv` and `--python` flags to target the correct environment.
+
+## Post-upgrade consistency check
+
+After a successful upgrade (when not `--dry-run`/`--check`/`--json`/`--rollback`/`--no-check`), pyup runs `pip check` (or `uv pip check` with `--uv`) to verify the environment is consistent:
+
+- **Success**: `pip check` exits 0 — no output (or pip's "No broken requirements found" message on stderr).
+- **Failure**: `pip check` exits non-zero — pyup prints the issues on stderr and suggests `pyup --rollback`.
+- **Non-fatal**: The check never changes pyup's exit code. It only informs.
+- **Disable**: `--no-check` skips the check entirely.

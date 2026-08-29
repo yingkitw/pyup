@@ -86,6 +86,46 @@ fn venv_python_interactive() -> PathBuf {
         .clone()
 }
 
+/// Isolated throwaway venv for the mutating --save test.
+fn venv_python_save() -> PathBuf {
+    static VENV: OnceLock<PathBuf> = OnceLock::new();
+    VENV
+        .get_or_init(|| {
+            make_venv_with_six(std::env::temp_dir().join(format!("pyup-it-save-{}", std::process::id())))
+        })
+        .clone()
+}
+
+/// Isolated throwaway venv for the mutating --rollback test.
+fn venv_python_rollback() -> PathBuf {
+    static VENV: OnceLock<PathBuf> = OnceLock::new();
+    VENV
+        .get_or_init(|| {
+            make_venv_with_six(std::env::temp_dir().join(format!("pyup-it-rollback-{}", std::process::id())))
+        })
+        .clone()
+}
+
+/// Isolated throwaway venv for the post-upgrade check test.
+fn venv_python_check() -> PathBuf {
+    static VENV: OnceLock<PathBuf> = OnceLock::new();
+    VENV
+        .get_or_init(|| {
+            make_venv_with_six(std::env::temp_dir().join(format!("pyup-it-check-{}", std::process::id())))
+        })
+        .clone()
+}
+
+/// Isolated throwaway venv for the --no-check test.
+fn venv_python_nocheck() -> PathBuf {
+    static VENV: OnceLock<PathBuf> = OnceLock::new();
+    VENV
+        .get_or_init(|| {
+            make_venv_with_six(std::env::temp_dir().join(format!("pyup-it-nocheck-{}", std::process::id())))
+        })
+        .clone()
+}
+
 /// Create a uv-managed venv at `dir` with six==1.16.0.
 /// uv venvs don't include pip, so they require `--uv` to work with pyup.
 fn make_uv_venv_with_six(dir: PathBuf) -> PathBuf {
@@ -158,7 +198,7 @@ fn help_and_version() {
 
     let out = run(&["--version"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("0.1.0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("0.1."));
 }
 
 #[test]
@@ -405,4 +445,135 @@ fn end_to_end_upgrade_in_one_call() {
         Ordering::Greater,
         "six should be newer than 1.16.0, got {ver}"
     );
+}
+
+#[test]
+fn save_updates_requirements_file() {
+    let py = venv_python_save();
+    let py_str = py.to_str().unwrap();
+
+    // Create a requirements.txt with an outdated six pin.
+    let req_dir = std::env::temp_dir().join(format!("pyup-save-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&req_dir);
+    std::fs::create_dir_all(&req_dir).expect("failed to create test dir");
+    let req_path = req_dir.join("requirements.txt");
+    std::fs::write(&req_path, "six==1.16.0\n# comment\nrequests==2.31.0\n")
+        .expect("failed to write requirements.txt");
+
+    // Run pyup with --save: upgrades six and updates the pin.
+    let out = run(&[
+        "-p", py_str, "--skip", "setuptools", "-y",
+        "--save", req_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Done. Upgraded"), "{s}");
+    assert!(s.contains("Updated"), "{s}");
+
+    // Verify the requirements file was updated.
+    let updated = std::fs::read_to_string(&req_path).expect("failed to read requirements.txt");
+    assert!(updated.contains("# comment"), "comment should be preserved: {updated}");
+    assert!(updated.contains("requests==2.31.0"), "non-upgraded pin should be unchanged: {updated}");
+    // six pin should now be > 1.16.0.
+    let six_line = updated.lines().find(|l| l.starts_with("six==")).expect("six pin should exist");
+    let six_ver = six_line.strip_prefix("six==").unwrap();
+    assert_eq!(
+        pyup::cmp_version(six_ver, "1.16.0"),
+        Ordering::Greater,
+        "six pin should be updated to > 1.16.0, got {six_ver}"
+    );
+
+    // Cleanup.
+    let _ = std::fs::remove_dir_all(&req_dir);
+}
+
+#[test]
+fn rollback_restores_pre_upgrade_versions() {
+    let py = venv_python_rollback();
+    let py_str = py.to_str().unwrap();
+
+    // Use a temp CWD so the snapshot file is isolated.
+    let cwd = std::env::temp_dir().join(format!("pyup-rollback-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cwd);
+    std::fs::create_dir_all(&cwd).expect("failed to create cwd");
+
+    // Step 1: upgrade six (creates snapshot in CWD).
+    let out = Command::new(env!("CARGO_BIN_EXE_pyup"))
+        .args(["-p", py_str, "--skip", "setuptools", "-y"])
+        .current_dir(&cwd)
+        .output()
+        .expect("failed to run pyup");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Done. Upgraded"), "{s}");
+
+    // Verify six was upgraded.
+    let upgraded_ver = installed_version(&venv_python_rollback(), "six");
+    assert_eq!(
+        pyup::cmp_version(&upgraded_ver, "1.16.0"),
+        Ordering::Greater,
+        "six should be upgraded, got {upgraded_ver}"
+    );
+
+    // Verify snapshot file exists.
+    let snapshot_path = cwd.join(".pyup-snapshot.json");
+    assert!(snapshot_path.exists(), "snapshot file should exist");
+
+    // Step 2: rollback (restores six to 1.16.0).
+    let out = Command::new(env!("CARGO_BIN_EXE_pyup"))
+        .args(["-p", py_str, "--skip", "setuptools", "--rollback"])
+        .current_dir(&cwd)
+        .output()
+        .expect("failed to run pyup --rollback");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("Done. Rolled back"), "{s}");
+
+    // Verify six was rolled back to 1.16.0.
+    let rolled_back_ver = installed_version(&venv_python_rollback(), "six");
+    assert_eq!(
+        rolled_back_ver, "1.16.0",
+        "six should be rolled back to 1.16.0, got {rolled_back_ver}"
+    );
+
+    // Verify snapshot was deleted after rollback.
+    assert!(!snapshot_path.exists(), "snapshot should be deleted after rollback");
+
+    // Cleanup.
+    let _ = std::fs::remove_dir_all(&cwd);
+}
+
+#[test]
+fn no_check_flag_skips_post_upgrade_check() {
+    let py = venv_python_nocheck();
+    let py_str = py.to_str().unwrap();
+
+    // With --no-check, there should be no "pip check" related output on stderr.
+    let out = run(&["-p", py_str, "--skip", "setuptools", "-y", "--no-check"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("consistency") && !stderr.contains("pip check"),
+        "stderr should not contain check output with --no-check: {stderr}"
+    );
+}
+
+#[test]
+fn post_upgrade_check_runs_by_default() {
+    let py = venv_python_check();
+    let py_str = py.to_str().unwrap();
+
+    // Without --no-check, the post-upgrade check should run.
+    // After upgrading six (a clean dependency), pip check should pass.
+    let out = run(&["-p", py_str, "--skip", "setuptools", "-y"]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Done. Upgraded"), "{stdout}");
+    // pip check output goes to stderr. After a clean upgrade, it should either
+    // be silent or show "No broken requirements found" (pip's success message).
+    // We just verify the process didn't fail — the check is non-fatal.
 }

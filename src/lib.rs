@@ -16,24 +16,27 @@ pub fn parse_pip_list(json: &str) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// A dependency constraint: package `dep` is pinned to exactly `version` by package `by`.
+/// A dependency specifier from an installed package's requirements.
+/// E.g. `pydantic-core==2.46.4` or `jmespath>=0.10.0,<=1.0.1`.
 #[derive(Debug, Clone)]
-pub struct Constraint {
-    pub dep: String,    // normalized lowercase name
-    pub version: String, // exact pinned version
-    pub by: String,      // package that imposes the pin
+pub struct SpecConstraint {
+    pub dep: String,      // normalized lowercase name (PEP 503)
+    pub operator: String,  // "==", ">=", "<=", ">", "<", "~=", "!="
+    pub version: String,   // version bound
+    pub by: String,        // package that imposes the constraint
 }
 
 /// Parse the JSON output of the constraint-detection Python script.
-/// Format: `[{"dep": "pydantic-core", "version": "2.46.4", "by": "pydantic"}, ...]`
-pub fn parse_constraints(json: &str) -> Result<Vec<Constraint>, String> {
+/// Format: `[{"dep": "pydantic-core", "op": "==", "version": "2.46.4", "by": "pydantic"}, ...]`
+pub fn parse_constraints(json: &str) -> Result<Vec<SpecConstraint>, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("bad constraint output: {e}"))?;
     let arr = v.as_array().ok_or("bad constraint output")?;
     Ok(arr
         .iter()
         .filter_map(|c| {
-            Some(Constraint {
+            Some(SpecConstraint {
                 dep: c["dep"].as_str()?.to_ascii_lowercase(),
+                operator: c["op"].as_str()?.to_string(),
                 version: c["version"].as_str()?.to_string(),
                 by: c["by"].as_str()?.to_string(),
             })
@@ -41,21 +44,151 @@ pub fn parse_constraints(json: &str) -> Result<Vec<Constraint>, String> {
         .collect())
 }
 
-/// Check if upgrading `name` to `latest` would violate any exact pin constraint.
+/// Check if `version` satisfies a single specifier with the given operator.
+/// Supports: ==, !=, >=, <=, >, <, ~= (PEP 440 compatible release).
+pub fn satisfies_specifier(version: &str, op: &str, bound: &str) -> bool {
+    let cmp = cmp_version(version, bound);
+    match op {
+        "==" => cmp == Ordering::Equal,
+        "!=" => cmp != Ordering::Equal,
+        ">=" => cmp != Ordering::Less,
+        "<=" => cmp != Ordering::Greater,
+        ">" => cmp == Ordering::Greater,
+        "<" => cmp == Ordering::Less,
+        "~=" => {
+            // Compatible release: ~=X.Y means >=X.Y, <X+1.0
+            // ~=X.Y.Z means >=X.Y.Z, <X.Y+1.0
+            // The bound must have at least 2 components.
+            // We check >= bound AND < (bound with last numeric component incremented, rest zeroed).
+            if cmp == Ordering::Less {
+                return false;
+            }
+            // Compute the upper bound: increment the second-to-last numeric component.
+            let toks = tokens(bound);
+            let nums: Vec<u64> = toks.iter().filter_map(|t| t.parse::<u64>().ok()).collect();
+            if nums.len() < 2 {
+                return true; // Can't compute upper bound, just check >=
+            }
+            // Take all numeric components except the last, increment the last of those.
+            let prefix_count = nums.len() - 1;
+            let mut upper_parts: Vec<u64> = nums[..prefix_count].to_vec();
+            if let Some(last) = upper_parts.last_mut() {
+                *last += 1;
+            }
+            // Build the upper bound version string: incremented parts followed by zeros.
+            let upper_ver: String = upper_parts
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            cmp_version(version, &upper_ver) == Ordering::Less
+        }
+        _ => true, // Unknown operator — be permissive
+    }
+}
+
+/// Check if upgrading `name` to `latest` would violate any dependency constraint.
 /// Returns the constraining package name if violated, or None if OK.
 pub fn violates_constraint(
     name: &str,
     latest: &str,
-    constraints: &[Constraint],
+    constraints: &[SpecConstraint],
 ) -> Option<String> {
     // Normalize: lowercase and replace underscores with hyphens (PEP 503 normalization).
     let lower = name.to_ascii_lowercase().replace('_', "-");
     for c in constraints {
-        if c.dep == lower && c.version != latest {
+        if c.dep == lower && !satisfies_specifier(latest, &c.operator, &c.version) {
             return Some(c.by.clone());
         }
     }
     None
+}
+
+/// Update `==` pins in a requirements file content to match upgraded versions.
+/// Only lines matching `name==old_version` (with optional whitespace) are updated.
+/// Comments (`#`), blank lines, `-r`/`-e`/`--index-url`/`--extra-index-url` lines,
+/// and lines with other specifiers (`>=`, `<=`, `~=`, `!=`) are preserved unchanged.
+/// Returns the updated content and the count of pins changed.
+pub fn update_requirements_pins(
+    content: &str,
+    upgrades: &[(String, String, String)], // (name, old_version, new_version)
+) -> (String, usize) {
+    // Build a lookup: normalized name → new version.
+    let mut new_versions: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for (name, _, new_v) in upgrades {
+        new_versions.insert(name.to_ascii_lowercase().replace('_', "-"), new_v.as_str());
+    }
+
+    let mut changed = 0usize;
+    let mut out = String::with_capacity(content.len());
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // Skip comments, blank lines, and option lines.
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        // Try to match `name==version` (with optional whitespace around ==).
+        if let Some(eq_pos) = trimmed.find("==") {
+            let pkg_name = trimmed[..eq_pos].trim();
+            let after_eq = &trimmed[eq_pos + 2..];
+            // Extract the version (up to whitespace or #).
+            let ver_end = after_eq
+                .find(|c: char| c.is_whitespace() || c == '#')
+                .unwrap_or(after_eq.len());
+            let current_pin = &after_eq[..ver_end];
+            let normalized = pkg_name.to_ascii_lowercase().replace('_', "-");
+            if let Some(&new_v) = new_versions.get(&normalized) {
+                if new_v != current_pin {
+                    // Replace the version in the original line, preserving everything else.
+                    // Find the version's position in the original line.
+                    let orig_eq = line.find("==").unwrap();
+                    let orig_ver_start = orig_eq + 2;
+                    // Skip whitespace after == in the original line.
+                    let after_eq = &line[orig_ver_start..];
+                    let ws_len = after_eq.bytes().take_while(|b| b.is_ascii_whitespace()).count();
+                    let orig_ver_start = orig_ver_start + ws_len;
+                    let orig_ver_end = orig_ver_start + current_pin.len();
+                    out.push_str(&line[..orig_ver_start]);
+                    out.push_str(new_v);
+                    out.push_str(&line[orig_ver_end..]);
+                    out.push('\n');
+                    changed += 1;
+                    continue;
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    // Remove trailing newline if original didn't have one.
+    if !content.ends_with('\n') && out.ends_with('\n') {
+        out.pop();
+    }
+    (out, changed)
+}
+
+/// Serialize a snapshot of `{name: old_version}` pairs as JSON.
+/// Used by `--rollback` to record pre-upgrade versions.
+pub fn serialize_snapshot(upgrades: &[(String, String)]) -> String {
+    let mut map = serde_json::Map::new();
+    for (name, version) in upgrades {
+        map.insert(name.clone(), Value::String(version.clone()));
+    }
+    serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_else(|_| "{}".into())
+}
+
+/// Parse a snapshot JSON file back into `(name, version)` pairs.
+pub fn parse_snapshot(json: &str) -> Result<Vec<(String, String)>, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("bad snapshot: {e}"))?;
+    let obj = v.as_object().ok_or("bad snapshot: expected object")?;
+    Ok(obj
+        .iter()
+        .filter_map(|(name, ver)| {
+            Some((name.clone(), ver.as_str()?.to_string()))
+        })
+        .collect())
 }
 
 /// Parsed `[tool.pyup]` config from `pyproject.toml`.
@@ -545,9 +678,107 @@ upgrade_strategy = "only-if-needed"
     }
 
     #[test]
+    fn snapshot_roundtrip() {
+        let upgrades = vec![
+            ("requests".into(), "2.31.0".into()),
+            ("six".into(), "1.16.0".into()),
+            ("numpy".into(), "1.26.0".into()),
+        ];
+        let json = serialize_snapshot(&upgrades);
+        let parsed = parse_snapshot(&json).unwrap();
+        // Parsed result is sorted by key (BTreeMap), so sort the input too.
+        let mut sorted = upgrades.clone();
+        sorted.sort();
+        assert_eq!(parsed, sorted);
+    }
+
+    #[test]
+    fn snapshot_empty() {
+        let json = serialize_snapshot(&[]);
+        assert_eq!(json, "{}");
+        let parsed = parse_snapshot(&json).unwrap();
+        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn snapshot_rejects_bad_json() {
+        assert!(parse_snapshot("not json").is_err());
+        assert!(parse_snapshot("[]").is_err()); // array, not object
+    }
+
+    #[test]
+    fn update_requirements_pins_basic() {
+        let content = "requests==2.31.0\nnumpy==1.26.0\n# comment\nsix==1.16.0\n";
+        let upgrades = vec![
+            ("requests".into(), "2.31.0".into(), "2.32.0".into()),
+            ("six".into(), "1.16.0".into(), "1.17.0".into()),
+        ];
+        let (out, changed) = update_requirements_pins(content, &upgrades);
+        assert_eq!(changed, 2);
+        assert!(out.contains("requests==2.32.0"));
+        assert!(out.contains("six==1.17.0"));
+        assert!(out.contains("numpy==1.26.0")); // unchanged
+        assert!(out.contains("# comment")); // preserved
+    }
+
+    #[test]
+    fn update_requirements_pins_preserves_comments_and_options() {
+        let content = "\
+# requirements.txt
+-r other.txt
+--index-url https://pypi.org/simple
+requests==2.31.0  # HTTP library
+six>=1.0
+";
+        let upgrades = vec![
+            ("requests".into(), "2.31.0".into(), "2.32.0".into()),
+        ];
+        let (out, changed) = update_requirements_pins(content, &upgrades);
+        assert_eq!(changed, 1);
+        assert!(out.contains("requests==2.32.0  # HTTP library"));
+        assert!(out.contains("-r other.txt"));
+        assert!(out.contains("--index-url https://pypi.org/simple"));
+        assert!(out.contains("six>=1.0")); // not an == pin, unchanged
+    }
+
+    #[test]
+    fn update_requirements_pins_normalizes_names() {
+        let content = "pydantic_core==2.41.5\n";
+        let upgrades = vec![
+            ("pydantic-core".into(), "2.41.5".into(), "2.46.4".into()),
+        ];
+        let (out, changed) = update_requirements_pins(content, &upgrades);
+        assert_eq!(changed, 1);
+        assert!(out.contains("pydantic_core==2.46.4"));
+    }
+
+    #[test]
+    fn update_requirements_pins_no_match() {
+        let content = "requests==2.31.0\n";
+        let upgrades = vec![
+            ("numpy".into(), "1.26.0".into(), "2.0.0".into()),
+        ];
+        let (out, changed) = update_requirements_pins(content, &upgrades);
+        assert_eq!(changed, 0);
+        assert_eq!(out, content);
+    }
+
+    #[test]
+    fn update_requirements_pins_already_up_to_date() {
+        let content = "requests==2.32.0\n";
+        let upgrades = vec![
+            ("requests".into(), "2.31.0".into(), "2.32.0".into()),
+        ];
+        let (out, changed) = update_requirements_pins(content, &upgrades);
+        // Pin already matches the new version — no change needed.
+        assert_eq!(changed, 0);
+        assert_eq!(out, content);
+    }
+
+    #[test]
     fn constraint_violation_detected() {
         let constraints = vec![
-            Constraint { dep: "pydantic-core".into(), version: "2.46.4".into(), by: "pydantic".into() },
+            SpecConstraint { dep: "pydantic-core".into(), operator: "==".into(), version: "2.46.4".into(), by: "pydantic".into() },
         ];
         // Upgrading pydantic-core to 2.48.0 violates the pin.
         assert_eq!(
@@ -563,6 +794,66 @@ upgrade_strategy = "only-if-needed"
         assert_eq!(
             violates_constraint("six", "1.17.0", &constraints),
             None
+        );
+    }
+
+    #[test]
+    fn satisfies_specifier_exact() {
+        assert!(satisfies_specifier("2.0.0", "==", "2.0.0"));
+        assert!(!satisfies_specifier("2.0.1", "==", "2.0.0"));
+        assert!(satisfies_specifier("2.0.0", "!=", "2.0.1"));
+        assert!(!satisfies_specifier("2.0.0", "!=", "2.0.0"));
+    }
+
+    #[test]
+    fn satisfies_specifier_comparison() {
+        assert!(satisfies_specifier("2.0.0", ">=", "1.0.0"));
+        assert!(satisfies_specifier("2.0.0", ">=", "2.0.0"));
+        assert!(!satisfies_specifier("1.0.0", ">=", "2.0.0"));
+        assert!(satisfies_specifier("1.0.0", "<=", "2.0.0"));
+        assert!(satisfies_specifier("2.0.0", "<=", "2.0.0"));
+        assert!(!satisfies_specifier("3.0.0", "<=", "2.0.0"));
+        assert!(satisfies_specifier("2.0.0", ">", "1.0.0"));
+        assert!(!satisfies_specifier("2.0.0", ">", "2.0.0"));
+        assert!(satisfies_specifier("1.0.0", "<", "2.0.0"));
+        assert!(!satisfies_specifier("2.0.0", "<", "2.0.0"));
+    }
+
+    #[test]
+    fn satisfies_specifier_compatible_release() {
+        // ~=1.4.2 means >=1.4.2, <1.5.0
+        assert!(satisfies_specifier("1.4.2", "~=", "1.4.2"));
+        assert!(satisfies_specifier("1.4.5", "~=", "1.4.2"));
+        assert!(!satisfies_specifier("1.5.0", "~=", "1.4.2"));
+        assert!(!satisfies_specifier("1.3.0", "~=", "1.4.2"));
+        // ~=1.4 means >=1.4, <2.0
+        assert!(satisfies_specifier("1.4.0", "~=", "1.4"));
+        assert!(satisfies_specifier("1.9.9", "~=", "1.4"));
+        assert!(!satisfies_specifier("2.0.0", "~=", "1.4"));
+        assert!(!satisfies_specifier("1.3.0", "~=", "1.4"));
+    }
+
+    #[test]
+    fn constraint_violation_range_specifiers() {
+        // jmespath>=0.10.0,<=1.0.1 imposed by ibm-cos-sdk
+        let constraints = vec![
+            SpecConstraint { dep: "jmespath".into(), operator: ">=".into(), version: "0.10.0".into(), by: "ibm-cos-sdk".into() },
+            SpecConstraint { dep: "jmespath".into(), operator: "<=".into(), version: "1.0.1".into(), by: "ibm-cos-sdk".into() },
+        ];
+        // Upgrading jmespath to 1.1.0 violates <=1.0.1.
+        assert_eq!(
+            violates_constraint("jmespath", "1.1.0", &constraints),
+            Some("ibm-cos-sdk".into())
+        );
+        // Upgrading to 1.0.1 is OK (satisfies both >=0.10.0 and <=1.0.1).
+        assert_eq!(
+            violates_constraint("jmespath", "1.0.1", &constraints),
+            None
+        );
+        // Upgrading to 0.9.0 violates >=0.10.0.
+        assert_eq!(
+            violates_constraint("jmespath", "0.9.0", &constraints),
+            Some("ibm-cos-sdk".into())
         );
     }
 

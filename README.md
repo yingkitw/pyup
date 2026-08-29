@@ -10,10 +10,13 @@
 
 - **One pip call**: All outdated packages are upgraded in a single `pip install --upgrade pkg1==latest pkg2==latest ...` — faster than per-package installs and respects pip's dependency resolver as a unit.
 - **Fast parallel checks**: Checks up to 32 packages against PyPI simultaneously. Uses a streaming fast path that reads only the first ~8KB of each PyPI response instead of downloading 12MB+ release metadata for heavy packages like `pydantic-core` or `matplotlib`.
-- **Dependency-safe**: Reads exact-pin constraints from your installed packages (via `importlib.metadata`) and skips upgrades that would break dependent packages. If pip hits a dependency conflict during upgrade, pyup automatically retries packages individually and skips the conflicting ones.
+- **Dependency-safe**: Reads dependency specifiers (`==`, `>=`, `<=`, `>`, `<`, `~=`, `!=`) from your installed packages (via `importlib.metadata`) and skips upgrades that would violate any constraint. If pip hits a dependency conflict during upgrade, pyup automatically retries packages individually and skips the conflicting ones.
 - **No Python dependencies**: pyup is a standalone Rust binary. It calls your existing `pip` or `uv` — no need to install anything into your Python environment.
 - **uv support**: Works with uv-managed virtual environments that don't include pip (`--uv` flag).
 - **CI-friendly**: `--check` exits non-zero when packages are outdated. `--json` outputs machine-readable results. Both work great in GitHub Actions, GitLab CI, and other pipelines.
+- **Requirements file sync**: `--save requirements.txt` updates `==` pins in your requirements file after upgrade, preserving comments, blank lines, and option lines.
+- **Rollback**: Every upgrade automatically saves a snapshot of pre-upgrade versions. Use `pyup --rollback` to restore them in a single pip call if something breaks.
+- **Post-upgrade verification**: After upgrading, pyup runs `pip check` to verify environment consistency. If issues are found, it suggests `--rollback`. Disable with `--no-check`.
 - **Config file**: Persist default settings in `[tool.pyup]` in `pyproject.toml`.
 - **Small binary**: Minimal dependencies (clap, serde_json, ureq). Release build uses LTO + strip for a compact binary.
 
@@ -82,6 +85,15 @@ pyup --filter "s*"
 # Use uv instead of pip (for uv-managed venvs without pip)
 pyup --uv
 
+# Upgrade and update == pins in requirements.txt
+pyup --save requirements.txt
+
+# Roll back to pre-upgrade versions if something breaks
+pyup --rollback
+
+# Skip the post-upgrade pip check
+pyup --no-check
+
 # Upgrade dependencies eagerly (not just when required)
 pyup --upgrade-strategy eager
 
@@ -141,17 +153,23 @@ Supported keys: `python`, `skip` (array), `filter` (array), `pre` (bool), `targe
 | `--pre` | Consider pre-releases as latest |
 | `--target <patch\|minor\|major>` | Maximum upgrade level to apply (default: all) |
 | `-j, --jobs <N>` | Parallel PyPI requests (default 32) |
+| `--save <FILE>` | Update `==` pins in this requirements file after upgrade (preserves comments, blank lines, option lines) |
+| `--rollback` | Restore packages to pre-upgrade versions from the last snapshot (saved automatically before each upgrade) |
+| `--no-check` | Skip post-upgrade `pip check` consistency verification |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 
 ## How it works
 
 1. Runs `{python} -m pip list --format=json` (or `uv pip list --python {python} --format=json` with `--uv`) to get installed packages and versions.
-2. Scans installed packages for exact-pin constraints (`==X.Y.Z` requirements via `importlib.metadata`). Packages pinned by other installed packages won't be upgraded beyond their pin.
+2. Scans installed packages for dependency specifiers (`==`, `>=`, `<=`, `>`, `<`, `~=`, `!=` via `importlib.metadata`). Packages constrained by other installed packages won't be upgraded beyond their specifier.
 3. Fetches each package's latest version from `https://pypi.org/pypi/{name}/json` in parallel (default 32 workers). Uses a streaming fast path that reads in 8KB chunks until `info.version` is found (up to 128KB), avoiding downloading the full `releases` object (12MB+ for heavy packages). Falls back to full parse only when pre-release filtering is needed.
 4. Compares versions with a PEP 440-ish comparator. With `--target`, only upgrades within the requested bump level (patch/minor/major) are kept. Packages pinned by other installed packages are skipped.
-5. Prints each package as it's checked: `current -> latest` (green) for outdated, `up to date (version)` for current, `check failed` (red) for errors, or `skip: pinned ==X.Y.Z by {pkg}` for constraint-blocked upgrades.
+5. Prints each package as it's checked: `current -> latest` (green) for outdated, `up to date (version)` for current, `check failed` (red) for errors, or `skip: {op}{version} by {pkg}` for constraint-blocked upgrades.
 6. After confirmation (or per-package with `--interactive`), runs a single `pip install --upgrade name==latest ...` for all selected outdated packages. If pip fails with a dependency conflict, automatically retries packages individually, skipping the ones that conflict.
+7. If `--save <FILE>` is specified, updates `==` pins in the requirements file to match the upgraded versions. Preserves comments, blank lines, `-r`/`-e`/`--index-url` lines, and non-`==` specifiers.
+8. A snapshot of pre-upgrade versions is saved to `.pyup-snapshot.json` before every upgrade. Use `pyup --rollback` to restore them in a single pip call. The snapshot is deleted after a successful rollback.
+9. After upgrading, pyup runs `pip check` (or `uv pip check` with `--uv`) to verify environment consistency. If issues are found, it suggests `--rollback`. Disable with `--no-check`.
 
 `pip` is always skipped to avoid self-upgrade foot-guns. Packages pinned by other installed packages (e.g. `pydantic` pins `pydantic-core==2.46.4`) are skipped to avoid breaking dependencies.
 
@@ -168,6 +186,9 @@ Supported keys: `python`, `skip` (array), `filter` (array), `pre` (bool), `targe
 | Config file | `pyproject.toml` | No | No | `pyproject.toml` | No |
 | `--target` (patch/minor/major) | Yes | No | No | No | No |
 | CI mode (`--check`, `--json`) | Yes | No | No | No | No |
+| Requirements file sync | Yes | No | Yes | Yes | No |
+| Rollback | Yes | No | No | Yes | No |
+| Post-upgrade `pip check` | Yes | No | No | Yes | No |
 | Interactive selection | Yes | Yes | No | Yes | No |
 | Python dependencies | None | Yes | Yes | Yes | Yes |
 
@@ -193,13 +214,19 @@ cargo run --example latest --pre six      # include pre-releases
 Yes. Use `--uv` to use `uv pip` commands instead of `python -m pip`. This is required for uv-managed virtual environments that don't include pip.
 
 **Will pyup break my dependencies?**
-pyup reads exact-pin constraints from your installed packages before upgrading. If package A requires `package-B==X.Y.Z`, pyup will not upgrade package-B beyond that version. Additionally, if pip reports a dependency conflict during upgrade, pyup retries packages individually and skips the conflicting ones.
+pyup reads dependency specifiers from your installed packages before upgrading. If package A requires `package-B>=1.0,<2.0`, pyup will not upgrade package-B to a version that violates that specifier. It supports all PEP 440 operators: `==`, `!=`, `>=`, `<=`, `>`, `<`, `~=`. Additionally, if pip reports a dependency conflict during upgrade, pyup retries packages individually and skips the conflicting ones.
 
 **Can I use pyup in CI/CD?**
 Yes. Use `pyup --check` to fail the build when packages are outdated, or `pyup --json --check` for machine-readable output. Both exit with code 1 when outdated packages are found.
 
 **Can I persist pyup settings?**
 Yes. Add a `[tool.pyup]` section to your `pyproject.toml` with default values for `skip`, `jobs`, `target`, `filter`, `pre`, `upgrade-strategy`, and `python`. CLI flags override config values.
+
+**Can pyup update my requirements.txt after upgrading?**
+Yes. Use `pyup --save requirements.txt` to update `==` pins in your requirements file to match the newly installed versions. Comments, blank lines, `-r`/`-e`/`--index-url` lines, and non-`==` specifiers (`>=`, `<=`, `~=`) are preserved unchanged.
+
+**What if an upgrade breaks something?**
+Every upgrade automatically saves a snapshot of pre-upgrade versions to `.pyup-snapshot.json` in the current directory. Run `pyup --rollback` to restore all packages to their pre-upgrade versions in a single pip call. The snapshot is deleted after a successful rollback.
 
 ## Architecture
 

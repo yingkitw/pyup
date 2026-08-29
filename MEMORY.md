@@ -2,7 +2,7 @@
 
 Institutional knowledge for the **pyup** crate. Consult before starting any task (AGENTS.md Step 0); harvest to it after completing work (Step 4).
 
-Last updated: 2026-08-27 (P0–P4 + audit fixes + config file + progress + fast path + conflict retry + constraints)
+Last updated: 2026-08-29 (P0–P4 + audit fixes + config file + progress + fast path + conflict retry + full specifier constraints + requirements sync + rollback + post-upgrade check)
 
 ## 1. Version Comparison Patterns
 
@@ -53,7 +53,7 @@ Last updated: 2026-08-27 (P0–P4 + audit fixes + config file + progress + fast 
 - **Fast path** (added 2026-08-27, updated): `latest()` reads the response in 8KB chunks until `info.version` is found (up to 128KB max). This avoids downloading the full `releases` object, which can be 12MB+ for packages with many versions. `info.version` position varies by package: ~7KB (six), ~28KB (ruff), ~44KB (orjson), ~82KB (matplotlib — long description/classifiers). The original 16KB fixed buffer was too small for matplotlib/orjson/ruff, causing fallback to full parse and timeouts. Chunked reading (8KB at a time) is more efficient — stops as soon as `info.version` is found.
 - Fast path fallback: if `info.version` is a pre-release and `--pre` is not set, or if `info.version` isn't in the first 128KB (extremely rare), pyup re-requests the full JSON and scans `releases` via `latest_from_json()`. The re-request is needed because the fast path consumed the response body.
 - **Conflict retry** (added 2026-08-27): when the single pip install call fails (dependency conflict), pyup automatically retries packages individually, skipping the ones that conflict. This handles cases like `ibm-cos-sdk==2.16.2` requiring `jmespath<=1.0.1` while pyup also tries to upgrade `jmespath==1.1.0`. The conflicting package is skipped with a message; other packages still get upgraded.
-- **Exact-pin constraints** (added 2026-08-27): before checking PyPI, pyup scans installed packages for `==X.Y.Z` requirements via `importlib.metadata`. If package A pins `dep==X.Y.Z`, pyup will not upgrade `dep` beyond that version. This prevents breaking dependent packages (e.g. `pydantic 2.13.4` pins `pydantic-core==2.46.4`; pyup skips upgrading `pydantic-core` to `2.48.0`). Name normalization: lowercase + replace `_` with `-` (PEP 503). Constraint fetching is non-fatal — if the Python script fails, pyup proceeds without constraints.
+- **Full PEP 440 specifier constraints** (updated 2026-08-29, was exact-pin only): before checking PyPI, pyup scans installed packages for all PEP 440 version specifiers (`==`, `!=`, `>=`, `<=`, `>`, `<`, `~=`) via `importlib.metadata`. `SpecConstraint` struct (replaces `Constraint`) stores `{dep, operator, version, by}`. `satisfies_specifier(version, op, bound)` checks if a version meets a single specifier using `cmp_version`. `~=` compatible-release: `~=1.4.2` means `>=1.4.2, <1.5.0` — upper bound computed by incrementing the second-to-last numeric component. `violates_constraint()` checks all specifiers for a package. Name normalization: lowercase + replace `_` with `-` (PEP 503). Constraint fetching is non-fatal — if the Python script fails, pyup proceeds without constraints.
 - **Yanked release filtering** (added 2026-08-27): `latest_from_json()` skips versions where all files are yanked (`yanked: true` on every file) or the file list is empty. Only checked during full parse. pip bypasses yank protection for exact pins (`==version`), so pyup MUST filter yanked versions itself. Verified with `django-twilio2` 0.9.0 (all files yanked).
 - `latest_from_json(v, pre)` is the pure parsing function for full parse, unit-testable without network.
 - Performance: default jobs increased from 16 to 32; timeout reduced from 60s to 30s. The fast path makes 32 parallel requests feasible even for heavy packages.
@@ -66,8 +66,8 @@ Last updated: 2026-08-27 (P0–P4 + audit fixes + config file + progress + fast 
 - Installed set: `{python} -m pip list --format=json` → parsed by `parse_pip_list` (array of `{name, version}`).
 - Upgrade: **single** `{python} -m pip install --upgrade {name}=={latest} ...` call with all outdated specs. This is pyup's core value — never fragment into per-package calls.
 - Default skips: `pip` is always skipped (lowercased) to avoid self-upgrade foot-guns. User `--skip` entries are merged in.
-- Exit code: non-zero pip status → `run_pip_install()` retries packages individually via `pip_install()`, skipping conflicts. Only if a single-package install also fails does `pip_failure_msg()` report the error.
-- `pip_install(python, uv, strategy, specs)` returns `Ok(bool)` — `true` on success, `false` on failure. This allows the retry loop to skip individual failures without aborting.
+- Exit code: non-zero pip status → `run_pip_install()` retries packages individually via `pip_install()`, skipping conflicts. Only if a single-package install also fails does `pip_failure_msg()` report the error with the real exit code.
+- `pip_install(python, uv, strategy, specs)` returns `Result<PipResult, String>` where `PipResult` is `Success | Failed(ExitStatus)`. This gives the retry loop the real exit code for error messages.
 - `--upgrade-strategy` (added 2026-08-27): passes `--upgrade-strategy eager|only-if-needed` through to pip. Default is pip's `only-if-needed` (only upgrade deps if required). `eager` upgrades all deps to latest.
 
 ### uv support (`--uv`, added 2026-08-27)
@@ -114,7 +114,7 @@ Last updated: 2026-08-27 (P0–P4 + audit fixes + config file + progress + fast 
 - `--interactive` is incompatible with `--dry-run`/`--check`/`--json` — those exit before the prompt path. No explicit conflict check needed; the early-return guards handle it.
 
 ### Output formatting
-- Outdated list: aligned name column (`{name:<w$}`), ` {current} -> \x1b[32m{latest}\x1b[0m` (green ANSI for the new version).
+- Outdated list: aligned name column (`{name:<w$}`), ` {current} -> {green(latest)}` (green ANSI for the new version, via `green()` helper that respects `NO_COLOR`).
 - `outdated.sort()` and `failed.sort()` for deterministic output (package names are the first tuple element).
 - Summary: `{n} package(s) outdated.` then `Done. Upgraded {n} package(s).` after pip.
 - **Progress goes to stderr** (`eprintln!("Checking N packages on PyPI...")`), not stdout. This keeps stdout clean for `--json` piping. Changed 2026-08-27 for P2; was previously `println!`.
@@ -168,12 +168,16 @@ Last updated: 2026-08-27 (P0–P4 + audit fixes + config file + progress + fast 
 ## 5. Dependency & Build Patterns
 
 - Intentionally minimal deps: `clap` (builder, not derive), `serde_json`, `ureq` (json feature). No `tokio`, no `reqwest`, no `thiserror`, no `anyhow`.
-- Test count: 19 unit tests (1 ignored — network) + 12 CLI tests = 31 total.
+- Test count: 31 unit tests (1 ignored — network) + 16 CLI tests = 47 total.
+- **Post-upgrade `pip check`** (added 2026-08-29): after every upgrade (not dry-run/check/json/rollback), pyup runs `pip check` (or `uv pip check` with `--uv`) to verify environment consistency. `run_post_upgrade_check()` in `main.rs` — non-fatal, only informs. If issues found, suggests `--rollback`. `--no-check` disables. Output goes to stderr. Competitive intelligence: pipu automatically runs `pipu check` after upgrades.
+- **CLI test venv isolation** (learned 2026-08-29): each mutating CLI test MUST have its own isolated venv via `OnceLock<PathBuf>`. Sharing venvs between mutating tests causes failures when tests run in parallel. Pattern: `fn venv_python_<test_name>() -> PathBuf { static VENV: OnceLock<PathBuf> = OnceLock::new(); VENV.get_or_init(|| make_venv_with_six(temp_dir.join(format!("pyup-it-<name>-{}", pid())))).clone() }`. Currently 7 isolated venvs: shared (read-only), target, interactive, save, rollback, check, nocheck.
+- **CLI test parallelism** (learned 2026-08-29): with 16 CLI tests all making PyPI API calls, running `cargo test` with default thread count (usually 10+) causes network contention and flaky failures. Fix: `cargo test -- --test-threads=4` limits parallel PyPI requests. Tests pass reliably with 4 threads.
+- **Requirements file sync `--save`** (added 2026-08-29): `update_requirements_pins(content, upgrades)` in `lib.rs` is a pure function that updates `==` pins in requirements file content. Replaces the version string in-place in the original line, preserving leading whitespace and trailing comments. Skips comments (`#`), blank lines, option lines (`-r`, `-e`, `--index-url`), and non-`==` specifiers. PEP 503 name normalization (lowercase + `_` → `-`). `save_requirements()` in `main.rs` handles file I/O. `--save` is ignored in dry-run/check/json mode (those exit before upgrade). Competitive intelligence: pipu has `--update-requirements`, pipupgrade has `--requirements`.
+- **Rollback `--rollback`** (added 2026-08-29): before every upgrade, pyup saves a snapshot of `{name: old_version}` for upgraded packages to `.pyup-snapshot.json` in CWD. `pyup --rollback` reads it, reinstalls old versions in a single pip call, then deletes the snapshot. `serialize_snapshot()`/`parse_snapshot()` are pure functions in `lib.rs`. `save_snapshot()`/`load_snapshot()`/`run_rollback()` handle I/O in `main.rs`. Snapshot is non-fatal (upgrade proceeds even if snapshot can't be written). `--rollback` bypasses the normal check/upgrade flow entirely. Competitive intelligence: pipu has `pipu rollback`.
 - Release profile: `lto = true`, `strip = true` for a small static binary.
 - Edition 2021 (global rules say 2024, but Cargo.toml is 2021 — bump only if there's a concrete reason).
 - `Cargo.lock` is committed (binary crates should commit it for reproducible builds). Removed from `.gitignore` on 2026-08-27.
 - `AGENTS.md` and `MEMORY.md` are tracked in git (removed from `.gitignore` on 2026-08-27) — they are project documentation that contributors need.
-- Test count: 19 unit tests (1 ignored — network) + 12 CLI tests = 31 total.
 - **NO_COLOR support** (added 2026-08-27): `use_color()` checks `NO_COLOR` env var and `stderr.is_terminal()` (via `std::io::IsTerminal`). `green()` and `red()` helpers wrap text in ANSI codes only when color is enabled. All 4 color output sites use these helpers instead of hardcoded `\x1b[32m`/`\x1b[31m`.
 - **`extract_info_version` hardening** (added 2026-08-27): searches for `"info"` first, then `"version"` within the info section. Prevents matching `"version"` in classifiers or description fields. Two new unit tests cover this.
 - **`pip_install` return type** (changed 2026-08-27): returns `PipResult` enum (`Success` | `Failed(ExitStatus)`) instead of `bool`, so `pip_failure_msg` gets the real exit code instead of `ExitStatus::default()` (which was always 0 on Unix).

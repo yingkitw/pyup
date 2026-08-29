@@ -1,6 +1,6 @@
 [package]
 name = "pyup"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Fast Rust CLI to check and upgrade all outdated Python packages with a single pip install call. Supports uv, pyproject.toml config, dependency constraints, and parallel PyPI checks."
 authors = ["Ying Kit WONG"]
